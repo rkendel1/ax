@@ -1,8 +1,10 @@
 // index.test-d.ts
 import { expectError, expectType } from 'tsd';
+import { z } from 'zod';
 
 // === Typesafe Signature Tests ===
 import { AxSignature } from './dsp/sig.js';
+import type { ZodConversionIssue } from './dsp/zodToSignature.js';
 
 // Test basic signature type inference
 const basicSig = AxSignature.create('question: string -> answer: string');
@@ -29,6 +31,49 @@ expectType<
     { analysisResult: string; score: number }
   >
 >(multiTypeSig);
+
+const zodSig = AxSignature.fromZod({
+  input: z.object({
+    title: z.string(),
+    count: z.number().optional(),
+  }),
+  output: z.object({
+    summary: z.string(),
+    tags: z.array(z.string()),
+  }),
+});
+expectType<
+  AxSignature<
+    { title: string; count?: number },
+    { summary: string; tags: string[] }
+  >
+>(zodSig);
+
+const zodInputOnly = AxSignature.fromZod({
+  input: z.object({
+    search: z.string(),
+  }),
+  output: z.object({
+    result: z.string(),
+  }),
+});
+expectType<AxSignature<{ search: string }, { result: string }>>(zodInputOnly);
+
+const strictZod = AxSignature.fromZod(
+  {
+    input: z.object({
+      query: z.string(),
+    }),
+  },
+  {
+    strict: true,
+    warnOnFallback: false,
+    onIssues: (issues) => {
+      expectType<readonly ZodConversionIssue[]>(issues);
+    },
+  }
+);
+expectType<AxSignature<{ query: string }, Record<string, never>>>(strictZod);
 
 // Test signature with missing types (should default to string)
 const missingTypesSig = AxSignature.create(

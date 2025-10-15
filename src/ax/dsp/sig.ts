@@ -9,6 +9,14 @@ import {
   parseSignature,
 } from './parser.js';
 import type { ParseSignature } from './types.js';
+import type { ZodTypeAny } from 'zod';
+import {
+  type InferZodInput,
+  type InferZodOutput,
+  type ZodConversionIssue,
+  zodObjectToSignatureFields,
+} from './zodToSignature.js';
+export type { ZodConversionIssue } from './zodToSignature.js';
 // Interface for programmatically defining field types
 export interface AxFieldType {
   readonly type:
@@ -551,6 +559,21 @@ export interface AxSignatureConfig {
   outputs: readonly AxField[];
 }
 
+export type AxSignatureFromZodOptions = {
+  /**
+   * When true, the conversion throws if any field must fall back to json or downgrade.
+   */
+  readonly strict?: boolean;
+  /**
+   * When true (default), a warning is emitted to the console if any fields are downgraded.
+   */
+  readonly warnOnFallback?: boolean;
+  /**
+   * Receives detailed downgrade information for custom handling.
+   */
+  readonly onIssues?: (issues: readonly ZodConversionIssue[]) => void;
+};
+
 export class AxSignature<
   _TInput extends Record<string, any> = Record<string, any>,
   _TOutput extends Record<string, any> = Record<string, any>,
@@ -564,6 +587,7 @@ export class AxSignature<
 
   // Validation caching - stores hash when validation last passed
   private validatedAtHash?: string;
+  private zodConversionIssues: readonly ZodConversionIssue[] = [];
 
   /**
    * @deprecated Use `AxSignature.create()` for better type safety instead of the constructor.
@@ -586,6 +610,7 @@ export class AxSignature<
       this.outputFields = [];
       this.sigHash = '';
       this.sigString = '';
+      this.zodConversionIssues = [];
       return;
     }
 
@@ -617,6 +642,7 @@ export class AxSignature<
       this.inputFields = sig.inputs.map((v) => this.parseParsedField(v));
       this.outputFields = sig.outputs.map((v) => this.parseParsedField(v));
       [this.sigHash, this.sigString] = this.updateHash();
+      this.zodConversionIssues = [];
     } else if (signature instanceof AxSignature) {
       this.description = signature.getDescription();
       this.inputFields = structuredClone(
@@ -631,6 +657,7 @@ export class AxSignature<
       if (signature.validatedAtHash === this.sigHash) {
         this.validatedAtHash = this.sigHash;
       }
+      this.zodConversionIssues = signature.getZodConversionIssues();
     } else if (typeof signature === 'object' && signature !== null) {
       // Handle AxSignatureConfig object
       if (!('inputs' in signature) || !('outputs' in signature)) {
@@ -657,6 +684,7 @@ export class AxSignature<
         this.inputFields = signature.inputs.map((v) => this.parseField(v));
         this.outputFields = signature.outputs.map((v) => this.parseField(v));
         [this.sigHash, this.sigString] = this.updateHash();
+        this.zodConversionIssues = [];
       } catch (error) {
         if (error instanceof AxSignatureValidationError) {
           throw error;
@@ -687,6 +715,172 @@ export class AxSignature<
       ParseSignature<T>['inputs'],
       ParseSignature<T>['outputs']
     >;
+  }
+
+  public static fromZod<TInputSchema, TOutputSchema>(
+    config: {
+      description?: string;
+      input?: TInputSchema;
+      output?: TOutputSchema;
+    },
+    options?: AxSignatureFromZodOptions
+  ): AxSignature<InferZodInput<TInputSchema>, InferZodOutput<TOutputSchema>> {
+    const issues: ZodConversionIssue[] = [];
+    const inputs = config.input
+      ? zodObjectToSignatureFields(
+          config.input as unknown as ZodTypeAny,
+          'input',
+          {
+            issues,
+            basePath: ['input'],
+          }
+        )
+      : [];
+    const outputs = config.output
+      ? zodObjectToSignatureFields(
+          config.output as unknown as ZodTypeAny,
+          'output',
+          {
+            issues,
+            basePath: ['output'],
+          }
+        )
+      : [];
+
+    if (issues.length) {
+      options?.onIssues?.(issues);
+
+      if (options?.strict) {
+        throw new AxSignatureValidationError(
+          'Unsupported Zod schema elements encountered during conversion',
+          undefined,
+          AxSignature.formatZodIssuesForSuggestion(issues)
+        );
+      }
+
+      if (options?.warnOnFallback !== false) {
+        AxSignature.warnAboutZodIssues(issues);
+      }
+    }
+
+    try {
+      const signature = new AxSignature({
+        description: config.description,
+        inputs,
+        outputs,
+      }) as AxSignature<
+        InferZodInput<TInputSchema>,
+        InferZodOutput<TOutputSchema>
+      >;
+      signature.setZodConversionIssues(issues);
+      return signature;
+    } catch (error) {
+      if (error instanceof AxSignatureValidationError) {
+        throw error;
+      }
+
+      throw new AxSignatureValidationError(
+        `Failed to create signature from Zod schema: ${error instanceof Error ? error.message : 'Unknown error'}`
+      );
+    }
+  }
+
+  private static formatZodIssuesForSuggestion(
+    issues: ReadonlyArray<ZodConversionIssue>
+  ): string {
+    const details = issues.map((issue) => {
+      const target = issue.path.join('.');
+      const severity =
+        issue.severity === 'downgraded' ? 'downgraded' : 'unsupported';
+      return `[${issue.context}] ${target} → ${issue.fallbackType} (${severity}: ${issue.reason})`;
+    });
+    return `Review the following conversions:\n${details.join('\n')}`;
+  }
+
+  private static warnAboutZodIssues(
+    issues: ReadonlyArray<ZodConversionIssue>
+  ): void {
+    const messageLines = issues.map((issue) => {
+      const target = issue.path.join('.');
+      return `  - [${issue.context}] ${target} → ${issue.fallbackType}${issue.schemaType ? ` (${issue.schemaType})` : ''}: ${issue.reason}`;
+    });
+    const message = [
+      '[AxSignature.fromZod] Some schema fields were downgraded or fell back to json.',
+      ...messageLines,
+    ].join('\n');
+    console.warn(message);
+  }
+
+  public static debugZodConversion<TInputSchema, TOutputSchema>(
+    config: {
+      description?: string;
+      input?: TInputSchema;
+      output?: TOutputSchema;
+    },
+    options?: AxSignatureFromZodOptions & {
+      readonly logger?: (issues: readonly ZodConversionIssue[]) => void;
+    }
+  ): {
+    readonly signature: AxSignature<
+      InferZodInput<TInputSchema>,
+      InferZodOutput<TOutputSchema>
+    >;
+    readonly issues: readonly ZodConversionIssue[];
+  } {
+    const collected: ZodConversionIssue[] = [];
+    const signature = AxSignature.fromZod(config, {
+      ...options,
+      warnOnFallback: options?.warnOnFallback ?? false,
+      onIssues: (issues) => {
+        collected.push(...issues);
+        options?.onIssues?.(issues);
+      },
+    });
+
+    if (collected.length > 0) {
+      const shouldWarn = options?.warnOnFallback !== false;
+      const logger =
+        options?.logger ??
+        (shouldWarn ? AxSignature.warnAboutZodIssues : undefined);
+      if (logger) {
+        logger(collected);
+      }
+    } else if (
+      !options?.logger &&
+      options?.warnOnFallback !== false &&
+      !collected.length
+    ) {
+      console.info(
+        '[AxSignature.debugZodConversion] No Zod downgrades detected.'
+      );
+    }
+
+    return {
+      signature,
+      issues: Object.freeze([...collected]),
+    };
+  }
+
+  public getZodConversionIssues = (): readonly ZodConversionIssue[] =>
+    this.zodConversionIssues;
+
+  public reportZodConversionIssues = (
+    logger: (
+      issues: readonly ZodConversionIssue[]
+    ) => void = AxSignature.warnAboutZodIssues
+  ): void => {
+    const issues = this.getZodConversionIssues();
+    if (issues.length === 0) {
+      return;
+    }
+    logger(issues);
+  };
+
+  private setZodConversionIssues(
+    issues: ReadonlyArray<ZodConversionIssue>
+  ): void {
+    this.zodConversionIssues =
+      issues.length > 0 ? Object.freeze([...issues]) : [];
   }
 
   private parseParsedField = (
